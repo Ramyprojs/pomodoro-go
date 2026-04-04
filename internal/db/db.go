@@ -1,6 +1,8 @@
 package db
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +10,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/Ramyprojs/pomodoro-go/internal/timer"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -83,6 +86,93 @@ func (d *DB) CloseDB() error {
 	return d.store.Close()
 }
 
+// SaveSession stores a completed or in-progress session in the history database.
+func (d *DB) SaveSession(session timer.Session) error {
+	if d == nil || d.store == nil {
+		return errors.New("db is not open")
+	}
+
+	id := session.ID
+	if id == 0 {
+		id = uint64(time.Now().UTC().UnixNano())
+	}
+
+	session.ID = id
+
+	payload, err := json.Marshal(session)
+	if err != nil {
+		return fmt.Errorf("marshal session: %w", err)
+	}
+
+	return d.store.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(sessionsBucket)
+		if bucket == nil {
+			return errors.New("sessions bucket missing")
+		}
+
+		return bucket.Put(sessionKey(id), payload)
+	})
+}
+
+// GetAllSessions returns all persisted sessions ordered from newest to oldest.
+func (d *DB) GetAllSessions() ([]timer.Session, error) {
+	if d == nil || d.store == nil {
+		return nil, errors.New("db is not open")
+	}
+
+	sessions := make([]timer.Session, 0)
+
+	err := d.store.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(sessionsBucket)
+		if bucket == nil {
+			return errors.New("sessions bucket missing")
+		}
+
+		cursor := bucket.Cursor()
+		for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
+			var session timer.Session
+			if err := json.Unmarshal(value, &session); err != nil {
+				return fmt.Errorf("unmarshal session: %w", err)
+			}
+
+			if session.ID == 0 {
+				session.ID = keyToID(key)
+			}
+
+			sessions = append(sessions, session)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return sessions, nil
+}
+
+// GetSessionsByDate returns sessions that started on the provided date.
+func (d *DB) GetSessionsByDate(date time.Time) ([]timer.Session, error) {
+	sessions, err := d.GetAllSessions()
+	if err != nil {
+		return nil, err
+	}
+
+	filtered := make([]timer.Session, 0)
+	target := date.In(date.Location())
+	targetYear, targetMonth, targetDay := target.Date()
+
+	for _, session := range sessions {
+		sessionDate := session.StartedAt.In(target.Location())
+		year, month, day := sessionDate.Date()
+		if year == targetYear && month == targetMonth && day == targetDay {
+			filtered = append(filtered, session)
+		}
+	}
+
+	return filtered, nil
+}
+
 func appDir() (string, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -103,4 +193,18 @@ func appDir() (string, error) {
 	}
 
 	return filepath.Join(homeDir, ".pomodoro-go"), nil
+}
+
+func sessionKey(id uint64) []byte {
+	key := make([]byte, 8)
+	binary.BigEndian.PutUint64(key, id)
+	return key
+}
+
+func keyToID(key []byte) uint64 {
+	if len(key) != 8 {
+		return 0
+	}
+
+	return binary.BigEndian.Uint64(key)
 }

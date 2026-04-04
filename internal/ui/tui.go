@@ -5,6 +5,8 @@ import (
 	"os"
 	"time"
 
+	appconfig "github.com/Ramyprojs/pomodoro-go/internal/config"
+	appnotify "github.com/Ramyprojs/pomodoro-go/internal/notify"
 	"github.com/Ramyprojs/pomodoro-go/internal/timer"
 	"github.com/charmbracelet/bubbles/progress"
 	tea "github.com/charmbracelet/bubbletea"
@@ -39,27 +41,37 @@ var (
 type Model struct {
 	width            int
 	height           int
+	config           appconfig.Config
+	engine           *timer.Timer
+	sequence         *timer.PomodoroSequence
 	sessionType      timer.SessionType
 	round            int
 	roundsBeforeLong int
-	total            time.Duration
-	remaining        time.Duration
+	waitingForNext   bool
+	statusMessage    string
 	progress         progress.Model
 }
 
-// NewModel creates a placeholder TUI model.
-func NewModel() Model {
+// NewModel creates the Pomodoro TUI model.
+func NewModel(cfg appconfig.Config) Model {
 	progressBar := progress.New(
 		progress.WithDefaultGradient(),
 		progress.WithWidth(34),
 	)
 
+	sequence := timer.NewPomodoroSequence(cfg.RoundsBeforeLong)
+	sessionType := sequence.Next()
+	engine := timer.NewTimer(sessionForType(sessionType, cfg))
+	engine.Start()
+
 	return Model{
-		sessionType:      timer.Work,
-		round:            1,
-		roundsBeforeLong: 4,
-		total:            25 * time.Minute,
-		remaining:        25 * time.Minute,
+		config:           cfg,
+		engine:           engine,
+		sequence:         sequence,
+		sessionType:      sessionType,
+		round:            sequence.CurrentRound(),
+		roundsBeforeLong: cfg.RoundsBeforeLong,
+		statusMessage:    "Timer running",
 		progress:         progressBar,
 	}
 }
@@ -77,18 +89,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = typed.Height
 		m.progress.Width = min(40, max(18, typed.Width-18))
 	case tickMsg:
-		if m.remaining > 0 {
-			m.remaining -= time.Second
-			if m.remaining < 0 {
-				m.remaining = 0
+		if m.engine != nil && m.engine.State == timer.Running {
+			m.engine.Tick()
+			if m.engine.Done() {
+				m.handleSessionCompletion()
 			}
 		}
 
-		return m, tickCmd()
+		if m.engine != nil && m.engine.State == timer.Running {
+			return m, tickCmd()
+		}
+
+		return m, nil
 	case tea.KeyMsg:
 		switch typed.String() {
 		case "ctrl+c", "q":
 			return m, tea.Quit
+		case "enter":
+			if m.waitingForNext {
+				m.startNextSession()
+				return m, tickCmd()
+			}
 		}
 	}
 
@@ -107,7 +128,17 @@ func (m Model) View() string {
 
 // Run starts the placeholder terminal UI.
 func Run() error {
-	program := tea.NewProgram(NewModel(), tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout))
+	cfg, err := appconfig.Load()
+	if err != nil {
+		return err
+	}
+
+	return RunWithConfig(*cfg)
+}
+
+// RunWithConfig starts the TUI with the provided configuration.
+func RunWithConfig(cfg appconfig.Config) error {
+	program := tea.NewProgram(NewModel(cfg), tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout))
 	_, err := program.Run()
 	return err
 }
@@ -130,10 +161,17 @@ func (m Model) renderTimerCard() string {
 		lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render(fmt.Sprintf("Round %d of %d", m.round, m.roundsBeforeLong)),
 	)
 
-	timerText := timerStyle.Render(formatCountdown(m.remaining))
+	timerText := timerStyle.Render(formatCountdown(m.remaining()))
 	progressView := m.progress.ViewAs(m.progressPercent())
 	sessionLabel := sessionLabelStyle.Foreground(progressColor).Render(m.sessionTitle())
-	statusBar := statusBarStyle.Render("Space pause  R reset  S skip  N note  ? help  Q quit")
+	statusText := "Space pause  R reset  S skip  N note  ? help  Q quit"
+	if m.waitingForNext {
+		statusText = "Session complete! Press Enter to start next"
+	}
+	if m.statusMessage != "" && !m.waitingForNext {
+		statusText = m.statusMessage
+	}
+	statusBar := statusBarStyle.Render(statusText)
 
 	body := lipgloss.JoinVertical(
 		lipgloss.Center,
@@ -162,16 +200,16 @@ func (m Model) sessionStyle() (lipgloss.Style, lipgloss.Color) {
 }
 
 func (m Model) progressPercent() float64 {
-	if m.total <= 0 {
+	if m.total() <= 0 {
 		return 0
 	}
 
-	elapsed := m.total - m.remaining
+	elapsed := m.total() - m.remaining()
 	if elapsed < 0 {
 		elapsed = 0
 	}
 
-	return float64(elapsed) / float64(m.total)
+	return float64(elapsed) / float64(m.total())
 }
 
 func (m Model) sessionTitle() string {
@@ -194,6 +232,70 @@ func formatCountdown(value time.Duration) string {
 	minutes := totalSeconds / 60
 	seconds := totalSeconds % 60
 	return fmt.Sprintf("%02d:%02d", minutes, seconds)
+}
+
+func (m *Model) total() time.Duration {
+	if m.engine == nil {
+		return 0
+	}
+
+	return m.engine.Current.Duration
+}
+
+func (m *Model) remaining() time.Duration {
+	if m.engine == nil {
+		return 0
+	}
+
+	return m.engine.Remaining
+}
+
+func (m *Model) handleSessionCompletion() {
+	m.statusMessage = "Session complete"
+	m.waitingForNext = false
+	_ = appnotify.NotifySessionEnd(m.sessionType.Label())
+
+	autoStart := m.sessionType.IsWork() && m.config.AutoStartBreaks
+	if !m.sessionType.IsWork() && m.config.AutoStartWork {
+		autoStart = true
+	}
+
+	if autoStart {
+		m.startNextSession()
+		return
+	}
+
+	m.waitingForNext = true
+}
+
+func (m *Model) startNextSession() {
+	nextType := m.sequence.Next()
+	m.sessionType = nextType
+	m.round = m.sequence.CurrentRound()
+	m.engine = timer.NewTimer(sessionForType(nextType, m.config))
+	m.engine.Start()
+	m.waitingForNext = false
+	m.statusMessage = fmt.Sprintf("%s session started", nextType.Label())
+	_ = appnotify.NotifySessionStart(nextType.Label())
+}
+
+func sessionForType(sessionType timer.SessionType, cfg appconfig.Config) timer.Session {
+	return timer.Session{
+		Type:      sessionType,
+		Duration:  durationForType(sessionType, cfg),
+		StartedAt: time.Now().UTC(),
+	}
+}
+
+func durationForType(sessionType timer.SessionType, cfg appconfig.Config) time.Duration {
+	switch sessionType {
+	case timer.ShortBreak:
+		return time.Duration(cfg.ShortBreak) * time.Minute
+	case timer.LongBreak:
+		return time.Duration(cfg.LongBreak) * time.Minute
+	default:
+		return time.Duration(cfg.WorkDuration) * time.Minute
+	}
 }
 
 func min(a, b int) int {

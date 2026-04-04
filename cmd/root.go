@@ -2,7 +2,11 @@ package cmd
 
 import "github.com/spf13/cobra"
 
-const version = "v0.1.0"
+var (
+	version = "v0.1.0"
+	commit  = "dev"
+	date    = "unknown"
+)
 
 var showVersion bool
 
@@ -28,4 +32,17 @@ func init() {
 // Execute runs the root command.
 func Execute() error {
 	return rootCmd.Execute()
+}
+
+// SetBuildInfo updates linker-injected build metadata used by commands.
+func SetBuildInfo(buildVersion, buildCommit, buildDate string) {
+	if buildVersion != "" {
+		version = buildVersion
+	}
+	if buildCommit != "" {
+		commit = buildCommit
+	}
+	if buildDate != "" {
+		date = buildDate
+	}
 }

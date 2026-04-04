@@ -9,6 +9,7 @@ import (
 	appconfig "github.com/Ramyprojs/pomodoro-go/internal/config"
 	appdb "github.com/Ramyprojs/pomodoro-go/internal/db"
 	appnotify "github.com/Ramyprojs/pomodoro-go/internal/notify"
+	appstats "github.com/Ramyprojs/pomodoro-go/internal/stats"
 	"github.com/Ramyprojs/pomodoro-go/internal/timer"
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -55,6 +56,8 @@ type Model struct {
 	capturingNote    bool
 	sessionSaved     bool
 	statusMessage    string
+	showStatsPanel   bool
+	statsSummary     appstats.Stats
 	noteInput        textinput.Model
 	progress         progress.Model
 }
@@ -83,6 +86,8 @@ func NewModel(cfg appconfig.Config) Model {
 		round:            sequence.CurrentRound(),
 		roundsBeforeLong: cfg.RoundsBeforeLong,
 		statusMessage:    "Timer running",
+		showStatsPanel:   true,
+		statsSummary:     loadStatsSummary(),
 		noteInput:        noteInput,
 		progress:         progressBar,
 	}
@@ -179,6 +184,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "?":
 			m.showHelp = !m.showHelp
 			return m, nil
+		case "tab":
+			m.showStatsPanel = !m.showStatsPanel
+			return m, nil
 		case "enter":
 			if m.waitingForNext {
 				m.startNextSession()
@@ -272,7 +280,12 @@ func (m Model) renderTimerCard() string {
 		body = lipgloss.JoinVertical(lipgloss.Left, body, "", m.helpOverlay())
 	}
 
-	return cardStyle.Render(body)
+	card := cardStyle.Render(body)
+	if !m.showStatsPanel {
+		return card
+	}
+
+	return lipgloss.JoinHorizontal(lipgloss.Top, card, m.renderStatsPanel())
 }
 
 func (m Model) sessionStyle() (lipgloss.Style, lipgloss.Color) {
@@ -321,6 +334,20 @@ func formatCountdown(value time.Duration) string {
 	return fmt.Sprintf("%02d:%02d", minutes, seconds)
 }
 
+func formatDuration(value time.Duration) string {
+	if value <= 0 {
+		return "0m"
+	}
+
+	hours := int(value / time.Hour)
+	minutes := int((value % time.Hour) / time.Minute)
+	if hours == 0 {
+		return fmt.Sprintf("%dm", minutes)
+	}
+
+	return fmt.Sprintf("%dh%02dm", hours, minutes)
+}
+
 func (m *Model) total() time.Duration {
 	if m.engine == nil {
 		return 0
@@ -341,6 +368,7 @@ func (m *Model) handleSessionCompletion() {
 	m.statusMessage = "Session complete"
 	m.waitingForNext = false
 	_ = m.persistCurrentSession()
+	m.statsSummary = loadStatsSummary()
 	_ = appnotify.NotifySessionEnd(m.sessionType.Label())
 
 	autoStart := m.sessionType.IsWork() && m.config.AutoStartBreaks
@@ -387,6 +415,25 @@ func durationForType(sessionType timer.SessionType, cfg appconfig.Config) time.D
 	}
 }
 
+func (m Model) renderStatsPanel() string {
+	panel := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("240")).
+		Padding(1, 2).
+		Margin(1, 1, 1, 0)
+
+	body := strings.Join([]string{
+		lipgloss.NewStyle().Bold(true).Render("Today"),
+		fmt.Sprintf("Completed sessions: %d", m.statsSummary.TodaySessions),
+		fmt.Sprintf("Focus time: %s", formatDuration(m.statsSummary.TodayWorkTime)),
+		fmt.Sprintf("Current streak: %d", m.statsSummary.CurrentStreak),
+		"",
+		"Tab to hide panel",
+	}, "\n")
+
+	return panel.Render(body)
+}
+
 func (m Model) helpOverlay() string {
 	lines := []string{
 		"Help",
@@ -428,6 +475,23 @@ func (m *Model) persistCurrentSession() error {
 
 	m.sessionSaved = true
 	return nil
+}
+
+func loadStatsSummary() appstats.Stats {
+	database, err := appdb.OpenDB("")
+	if err != nil {
+		return appstats.Stats{}
+	}
+	defer func() {
+		_ = database.CloseDB()
+	}()
+
+	sessions, err := database.GetAllSessions()
+	if err != nil {
+		return appstats.Stats{}
+	}
+
+	return appstats.Calculate(sessions)
 }
 
 func min(a, b int) int {

@@ -17,7 +17,7 @@ var rootCmd = &cobra.Command{
 			return printVersion(cmd.OutOrStdout())
 		}
 
-		return cmd.Help()
+		return runStartCommand()
 	},
 }
 

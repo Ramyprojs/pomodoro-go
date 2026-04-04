@@ -93,6 +93,11 @@ func executeRootCommand(t *testing.T, homeDir, input string, args ...string) (st
 	rootCmd.SetErr(&stderr)
 	rootCmd.SetIn(strings.NewReader(input))
 	rootCmd.SetArgs(args)
+	showVersion = false
+	statsFlagToday = false
+	statsFlagWeek = false
+	statsFlagAll = false
+	statsFlagJSON = false
 
 	err := rootCmd.Execute()
 	output := stdout.String()

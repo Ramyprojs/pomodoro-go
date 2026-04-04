@@ -131,6 +131,106 @@ func TestSaveSessionAutoAssignsID(t *testing.T) {
 	}
 }
 
+func TestDeleteSession(t *testing.T) {
+	t.Parallel()
+
+	database := openTestDB(t)
+
+	first := timer.Session{ID: 111, Type: timer.Work, Duration: 25 * time.Minute, StartedAt: time.Date(2026, 4, 4, 9, 0, 0, 0, time.UTC)}
+	second := timer.Session{ID: 222, Type: timer.ShortBreak, Duration: 5 * time.Minute, StartedAt: time.Date(2026, 4, 4, 9, 30, 0, 0, time.UTC)}
+
+	if err := database.SaveSession(first); err != nil {
+		t.Fatalf("SaveSession(first) error = %v", err)
+	}
+
+	if err := database.SaveSession(second); err != nil {
+		t.Fatalf("SaveSession(second) error = %v", err)
+	}
+
+	if err := database.DeleteSession(first.ID); err != nil {
+		t.Fatalf("DeleteSession() error = %v", err)
+	}
+
+	sessions, err := database.GetAllSessions()
+	if err != nil {
+		t.Fatalf("GetAllSessions() error = %v", err)
+	}
+
+	if len(sessions) != 1 {
+		t.Fatalf("len(GetAllSessions()) = %d, want 1", len(sessions))
+	}
+
+	if sessions[0].ID != second.ID {
+		t.Fatalf("sessions[0].ID = %d, want %d", sessions[0].ID, second.ID)
+	}
+}
+
+func TestClearSessions(t *testing.T) {
+	t.Parallel()
+
+	database := openTestDB(t)
+
+	for _, session := range []timer.Session{
+		{ID: 1, Type: timer.Work, Duration: 25 * time.Minute, StartedAt: time.Date(2026, 4, 4, 8, 0, 0, 0, time.UTC)},
+		{ID: 2, Type: timer.ShortBreak, Duration: 5 * time.Minute, StartedAt: time.Date(2026, 4, 4, 8, 30, 0, 0, time.UTC)},
+	} {
+		if err := database.SaveSession(session); err != nil {
+			t.Fatalf("SaveSession(%d) error = %v", session.ID, err)
+		}
+	}
+
+	if err := database.ClearSessions(); err != nil {
+		t.Fatalf("ClearSessions() error = %v", err)
+	}
+
+	sessions, err := database.GetAllSessions()
+	if err != nil {
+		t.Fatalf("GetAllSessions() error = %v", err)
+	}
+
+	if len(sessions) != 0 {
+		t.Fatalf("len(GetAllSessions()) = %d, want 0", len(sessions))
+	}
+}
+
+func TestPruneSessionsKeepsNewest(t *testing.T) {
+	t.Parallel()
+
+	database := openTestDB(t)
+
+	for _, session := range []timer.Session{
+		{ID: 100, Type: timer.Work, Duration: 25 * time.Minute, StartedAt: time.Date(2026, 4, 4, 8, 0, 0, 0, time.UTC)},
+		{ID: 200, Type: timer.ShortBreak, Duration: 5 * time.Minute, StartedAt: time.Date(2026, 4, 4, 8, 30, 0, 0, time.UTC)},
+		{ID: 300, Type: timer.Work, Duration: 25 * time.Minute, StartedAt: time.Date(2026, 4, 4, 9, 0, 0, 0, time.UTC)},
+		{ID: 400, Type: timer.ShortBreak, Duration: 5 * time.Minute, StartedAt: time.Date(2026, 4, 4, 9, 30, 0, 0, time.UTC)},
+	} {
+		if err := database.SaveSession(session); err != nil {
+			t.Fatalf("SaveSession(%d) error = %v", session.ID, err)
+		}
+	}
+
+	if err := database.PruneSessions(2); err != nil {
+		t.Fatalf("PruneSessions() error = %v", err)
+	}
+
+	sessions, err := database.GetAllSessions()
+	if err != nil {
+		t.Fatalf("GetAllSessions() error = %v", err)
+	}
+
+	if len(sessions) != 2 {
+		t.Fatalf("len(GetAllSessions()) = %d, want 2", len(sessions))
+	}
+
+	if sessions[0].ID != 400 {
+		t.Fatalf("sessions[0].ID = %d, want 400", sessions[0].ID)
+	}
+
+	if sessions[1].ID != 300 {
+		t.Fatalf("sessions[1].ID = %d, want 300", sessions[1].ID)
+	}
+}
+
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
 

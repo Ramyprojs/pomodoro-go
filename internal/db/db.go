@@ -173,6 +173,76 @@ func (d *DB) GetSessionsByDate(date time.Time) ([]timer.Session, error) {
 	return filtered, nil
 }
 
+// DeleteSession removes a session from the history database by ID.
+func (d *DB) DeleteSession(id uint64) error {
+	if d == nil || d.store == nil {
+		return errors.New("db is not open")
+	}
+
+	return d.store.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(sessionsBucket)
+		if bucket == nil {
+			return errors.New("sessions bucket missing")
+		}
+
+		return bucket.Delete(sessionKey(id))
+	})
+}
+
+// ClearSessions removes every stored session.
+func (d *DB) ClearSessions() error {
+	if d == nil || d.store == nil {
+		return errors.New("db is not open")
+	}
+
+	return d.store.Update(func(tx *bolt.Tx) error {
+		if err := tx.DeleteBucket(sessionsBucket); err != nil && !errors.Is(err, bolt.ErrBucketNotFound) {
+			return fmt.Errorf("delete sessions bucket: %w", err)
+		}
+
+		if _, err := tx.CreateBucketIfNotExists(sessionsBucket); err != nil {
+			return fmt.Errorf("recreate sessions bucket: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// PruneSessions deletes the oldest sessions beyond the newest keepLast entries.
+func (d *DB) PruneSessions(keepLast int) error {
+	if d == nil || d.store == nil {
+		return errors.New("db is not open")
+	}
+
+	if keepLast <= 0 {
+		return d.ClearSessions()
+	}
+
+	return d.store.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(sessionsBucket)
+		if bucket == nil {
+			return errors.New("sessions bucket missing")
+		}
+
+		cursor := bucket.Cursor()
+		count := bucket.Stats().KeyN
+		toDelete := count - keepLast
+		if toDelete <= 0 {
+			return nil
+		}
+
+		for key, _ := cursor.First(); key != nil && toDelete > 0; key, _ = cursor.Next() {
+			keyCopy := append([]byte(nil), key...)
+			if err := bucket.Delete(keyCopy); err != nil {
+				return fmt.Errorf("delete pruned session: %w", err)
+			}
+			toDelete--
+		}
+
+		return nil
+	})
+}
+
 func appDir() (string, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {

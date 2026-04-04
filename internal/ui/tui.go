@@ -3,12 +3,15 @@ package ui
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	appconfig "github.com/Ramyprojs/pomodoro-go/internal/config"
+	appdb "github.com/Ramyprojs/pomodoro-go/internal/db"
 	appnotify "github.com/Ramyprojs/pomodoro-go/internal/notify"
 	"github.com/Ramyprojs/pomodoro-go/internal/timer"
 	"github.com/charmbracelet/bubbles/progress"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
@@ -48,7 +51,11 @@ type Model struct {
 	round            int
 	roundsBeforeLong int
 	waitingForNext   bool
+	showHelp         bool
+	capturingNote    bool
+	sessionSaved     bool
 	statusMessage    string
+	noteInput        textinput.Model
 	progress         progress.Model
 }
 
@@ -63,6 +70,10 @@ func NewModel(cfg appconfig.Config) Model {
 	sessionType := sequence.Next()
 	engine := timer.NewTimer(sessionForType(sessionType, cfg))
 	engine.Start()
+	noteInput := textinput.New()
+	noteInput.Placeholder = "Add a note to this session"
+	noteInput.CharLimit = 140
+	noteInput.Width = 32
 
 	return Model{
 		config:           cfg,
@@ -72,6 +83,7 @@ func NewModel(cfg appconfig.Config) Model {
 		round:            sequence.CurrentRound(),
 		roundsBeforeLong: cfg.RoundsBeforeLong,
 		statusMessage:    "Timer running",
+		noteInput:        noteInput,
 		progress:         progressBar,
 	}
 }
@@ -88,6 +100,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = typed.Width
 		m.height = typed.Height
 		m.progress.Width = min(40, max(18, typed.Width-18))
+		m.noteInput.Width = max(24, typed.Width/2)
 	case tickMsg:
 		if m.engine != nil && m.engine.State == timer.Running {
 			m.engine.Tick()
@@ -102,9 +115,70 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		return m, nil
 	case tea.KeyMsg:
+		if m.capturingNote {
+			switch typed.String() {
+			case "esc":
+				m.capturingNote = false
+				m.noteInput.Blur()
+				m.statusMessage = "Note cancelled"
+				return m, nil
+			case "enter":
+				m.engine.Current.Notes = strings.TrimSpace(m.noteInput.Value())
+				m.noteInput.SetValue("")
+				m.noteInput.Blur()
+				m.capturingNote = false
+				m.statusMessage = "Note saved"
+				return m, nil
+			}
+
+			var cmd tea.Cmd
+			m.noteInput, cmd = m.noteInput.Update(msg)
+			return m, cmd
+		}
+
 		switch typed.String() {
 		case "ctrl+c", "q":
+			if err := m.persistCurrentSession(); err != nil {
+				m.statusMessage = fmt.Sprintf("Save failed: %v", err)
+			}
 			return m, tea.Quit
+		case " ":
+			if m.waitingForNext || m.engine == nil {
+				return m, nil
+			}
+			if m.engine.State == timer.Running {
+				m.engine.Pause()
+				m.statusMessage = "Timer paused"
+				return m, nil
+			}
+			m.engine.Resume()
+			m.statusMessage = "Timer resumed"
+			return m, tickCmd()
+		case "r":
+			if m.engine == nil {
+				return m, nil
+			}
+			m.engine.Reset()
+			m.engine.Start()
+			m.sessionSaved = false
+			m.waitingForNext = false
+			m.statusMessage = "Session reset"
+			return m, tickCmd()
+		case "s":
+			m.startNextSession()
+			return m, tickCmd()
+		case "n":
+			if m.engine == nil {
+				return m, nil
+			}
+			m.capturingNote = true
+			m.noteInput.SetValue(m.engine.Current.Notes)
+			m.noteInput.Focus()
+			m.statusMessage = "Editing note"
+			return m, textinput.Blink
+		case "?":
+			m.showHelp = !m.showHelp
+			return m, nil
 		case "enter":
 			if m.waitingForNext {
 				m.startNextSession()
@@ -185,6 +259,19 @@ func (m Model) renderTimerCard() string {
 		statusBar,
 	)
 
+	if m.capturingNote {
+		noteBox := lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("69")).
+			Padding(0, 1).
+			Render("Note\n" + m.noteInput.View())
+		body = lipgloss.JoinVertical(lipgloss.Left, body, "", noteBox)
+	}
+
+	if m.showHelp {
+		body = lipgloss.JoinVertical(lipgloss.Left, body, "", m.helpOverlay())
+	}
+
 	return cardStyle.Render(body)
 }
 
@@ -253,6 +340,7 @@ func (m *Model) remaining() time.Duration {
 func (m *Model) handleSessionCompletion() {
 	m.statusMessage = "Session complete"
 	m.waitingForNext = false
+	_ = m.persistCurrentSession()
 	_ = appnotify.NotifySessionEnd(m.sessionType.Label())
 
 	autoStart := m.sessionType.IsWork() && m.config.AutoStartBreaks
@@ -275,6 +363,7 @@ func (m *Model) startNextSession() {
 	m.engine = timer.NewTimer(sessionForType(nextType, m.config))
 	m.engine.Start()
 	m.waitingForNext = false
+	m.sessionSaved = false
 	m.statusMessage = fmt.Sprintf("%s session started", nextType.Label())
 	_ = appnotify.NotifySessionStart(nextType.Label())
 }
@@ -296,6 +385,49 @@ func durationForType(sessionType timer.SessionType, cfg appconfig.Config) time.D
 	default:
 		return time.Duration(cfg.WorkDuration) * time.Minute
 	}
+}
+
+func (m Model) helpOverlay() string {
+	lines := []string{
+		"Help",
+		"space: pause or resume",
+		"r: reset current session",
+		"s: skip to next session",
+		"n: add a note",
+		"enter: start next session",
+		"?: toggle help",
+		"q / ctrl+c: quit",
+	}
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("240")).
+		Padding(0, 1).
+		Render(strings.Join(lines, "\n"))
+}
+
+func (m *Model) persistCurrentSession() error {
+	if m == nil || m.engine == nil || m.sessionSaved || m.engine.Current.StartedAt.IsZero() {
+		return nil
+	}
+
+	database, err := appdb.OpenDB("")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = database.CloseDB()
+	}()
+
+	if err := database.SaveSession(m.engine.Current); err != nil {
+		return err
+	}
+	if err := database.PruneSessions(m.config.MaxHistory); err != nil {
+		return err
+	}
+
+	m.sessionSaved = true
+	return nil
 }
 
 func min(a, b int) int {

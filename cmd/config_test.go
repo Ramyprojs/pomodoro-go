@@ -98,6 +98,10 @@ func executeRootCommand(t *testing.T, homeDir, input string, args ...string) (st
 	statsFlagWeek = false
 	statsFlagAll = false
 	statsFlagJSON = false
+	startWorkMinutes = 0
+	startShortMinutes = 0
+	startLongMinutes = 0
+	startNoNotify = false
 
 	err := rootCmd.Execute()
 	output := stdout.String()
